@@ -32,12 +32,8 @@ OWNER = "4242"
 CJK = re.compile(r"[一-鿿]")
 WM0 = time.time() - 3600  # a realistic cursor: recent enough for the fresh-board floor
 
-# Stand-in for the `hermes` CLI: `cron list [--json]` over a jobs.json next to it
-# (only reached when doctor cannot read the real store), `cron edit`, which edits
-# the real store $HERMES_HOME/cron/jobs.json when there is one (else the jobs.json
-# next to it), and `send`, which answers with send_reply.json (default: a
-# delivered message) and logs its stdin body to sends.jsonl; every call is
-# appended to calls.jsonl.
+# Stand-in for Hermes CLI calls made by the existing helper. Delivery logs the
+# actual recipient and body; doctor delegates migration to the native command.
 FAKE_HERMES = '''#!{python}
 import json, os, sys
 from pathlib import Path
@@ -45,6 +41,8 @@ here = Path(__file__).resolve().parent
 args = sys.argv[1:]
 with open(here / "calls.jsonl", "a") as f:
     f.write(json.dumps(args) + "\\n")
+if args[:1] == ["--profile"]:
+    args = args[2:]
 if args[:1] == ["send"]:
     body = sys.stdin.read() if args[-2:] == ["--file", "-"] else None
     with open(here / "sends.jsonl", "a") as f:
@@ -58,17 +56,16 @@ jobs = json.loads((here / "jobs.json").read_text())
 store = Path(os.environ["HERMES_HOME"]) / "cron" / "jobs.json"
 if args[:2] == ["cron", "list"]:
     print(json.dumps(jobs) if "--json" in args else "(text)")
-elif args[:2] == ["cron", "edit"]:
-    doc = json.loads(store.read_text()) if store.exists() else None
-    target = doc["jobs"] if doc is not None else jobs
-    job = next(j for j in target if j["id"] == args[2])
-    rest = args[3:]
-    for flag, val in zip(rest[::2], rest[1::2]):
-        job[flag[2:].replace("-", "_")] = val
-    if doc is not None:
-        store.write_text(json.dumps(doc))
-    else:
-        (here / "jobs.json").write_text(json.dumps(jobs))
+elif args == ["followups-cron", "--existing"]:
+    doc = json.loads(store.read_text())
+    matches = [j for j in doc["jobs"] if j.get("script") == "followup-digest.py"]
+    if len(matches) != 1:
+        sys.exit(2)
+    matches[0].update(monitor_script="followup-wake.py", deliver="local",
+                      failure_deliver="local", enabled_toolsets=["hermes-autonomous", "no_mcp"])
+    for name in ("followup-wake.py", "followup-digest.py"):
+        (store.parent.parent / "scripts" / name).touch()
+    store.write_text(json.dumps(doc))
 else:
     sys.exit(2)
 '''
@@ -531,16 +528,6 @@ class DevLog(Home):
         self.settings_file().write_text(json.dumps(s))
         self.assertIs(self.digest_dev_log(), False)
 
-    def test_readme_cron_is_wake_gated_and_local(self):
-        for name in ("README.md", "README.zh-CN.md"):
-            with self.subTest(name=name):
-                text = (ROOT / name).read_text(encoding="utf-8")
-                cmd = text.split("hermes cron create", 1)[1].split("```", 1)[0]
-                self.assertIn("--monitor-script followup-wake.py", cmd)
-                self.assertIn("--deliver local --failure-deliver origin", cmd)
-                self.assertNotIn("--deliver origin", cmd)
-
-
 class IncludeGroups(Home):
     def setUp(self):
         super().setUp()
@@ -810,18 +797,17 @@ class PromptContract(Home):
             self.assertEqual(self.add(f"existing-{i}"), i)
 
     def example_doc(self) -> dict:
-        """The heredoc in §5: python3 ... apply <<'JSON' ... JSON."""
-        import re
-        m = re.search(r"followups\.py\" apply <<'JSON'\n(.*?)\nJSON\n", self.text, re.S)
-        self.assertIsNotNone(m, "apply heredoc example not found in prompts/review.md")
-        return json.loads(m.group(1))
+        """The native apply tool's full document example in §5."""
+        m = re.search(r'```json\n(\{"document": \{.*?\}\})\n```', self.text, re.S)
+        self.assertIsNotNone(m, "apply tool example not found in prompts/review.md")
+        return json.loads(m.group(1))["document"]
 
     def inline_snippets(self, prefix: str) -> list[str]:
         """Backticked inline examples starting with ``prefix``, e.g. `"sent": {...}`."""
         import re
         return re.findall(r"`(" + re.escape(prefix) + r"[^`]*)`", self.text)
 
-    def test_heredoc_example_applies(self):
+    def test_native_tool_example_applies(self):
         doc = self.example_doc()
         # Guard the extraction itself: it must be the full example, not a fragment.
         self.assertTrue({"new_followups", "decisions", "sent", "watermark"} <= set(doc), doc)
@@ -1125,8 +1111,7 @@ class DigestTruncationAndNoise(Home):
 
 
 class Doctor(Home):
-    FIX = ["--monitor-script", "followup-wake.py", "--deliver", "local",
-           "--failure-deliver", "origin"]
+    FIX = ["followups-cron", "--existing"]
 
     def setUp(self):
         super().setUp()
@@ -1138,20 +1123,8 @@ class Doctor(Home):
         (self.bin / "calls.jsonl").unlink(missing_ok=True)  # forget setup's own doctor run
         self.set_jobs([])
 
-    def test_create_command_uses_a_positional_prompt(self):
-        # `hermes cron create` has no --prompt flag; the prompt is positional.
-        # A suggestion that cannot be pasted is worse than no suggestion.
-        spec = importlib.util.spec_from_file_location("followups_probe", FOLLOWUPS)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        cmd = mod._create_commands()[-1]
-        self.assertNotIn("--prompt", cmd)
-        self.assertIn("prompts/review.md", cmd)
-        self.assertLess(cmd.index("prompts/review.md"), cmd.index("--name"))
-
     def job(self, **over) -> dict:
-        """One entry shaped like Hermes 0.22.2's own store: unset fields are null,
-        not absent, and there is no failure_deliver until `cron edit` sets one."""
+        """One configured review entry in the Hermes cron store."""
         j = {"id": "a1b2c3", "name": "proactive follow-ups",
              "prompt": "Read /x/prompts/review.md and follow it", "skills": [], "skill": None,
              "model": None, "provider": None, "base_url": None,
@@ -1163,7 +1136,8 @@ class Doctor(Home):
              "enabled": True, "state": "scheduled", "paused_at": None, "paused_reason": None,
              "created_at": "2026-10-01T09:00:00+00:00", "next_run_at": None,
              "last_run_at": None, "last_status": None, "last_error": None,
-             "deliver": "local", "origin": None, "enabled_toolsets": None, "workdir": None}
+             "deliver": "local", "origin": None,
+             "enabled_toolsets": ["hermes-autonomous", "no_mcp"], "workdir": None}
         j.update(over)
         return j
 
@@ -1184,7 +1158,7 @@ class Doctor(Home):
         return p, json.loads(p.stdout)
 
     def edits(self) -> list[list[str]]:
-        return [c for c in self.hermes_calls() if c[:2] == ["cron", "edit"]]
+        return [c for c in self.hermes_calls() if c[:1] == ["followups-cron"]]
 
     def test_healthy_job_is_ok_and_fix_does_not_edit(self):
         self.set_jobs([self.job()])
@@ -1232,22 +1206,23 @@ class Doctor(Home):
     def test_old_job_warns_and_fix_edits_it_in_place(self):
         other = self.job(id="zzz999", name="unrelated", prompt="check the mailbox",
                          script="mailbox.py", monitor_script=None, deliver="origin")
-        self.set_jobs([self.job(monitor_script=None, deliver="origin"), other])
+        self.set_jobs([self.job(monitor_script=None, deliver="origin", enabled_toolsets=None), other])
         p, rep = self.doctor()
         self.assertEqual(p.returncode, 1)
         self.assertFalse(rep["ok"])
         warns = {c["name"] for c in rep["checks"] if c["status"] == "WARN"}
-        self.assertEqual(warns, {"job a1b2c3: monitor_script", "job a1b2c3: deliver"})
+        self.assertEqual(warns, {"job a1b2c3: monitor_script", "job a1b2c3: deliver",
+                                 "job a1b2c3: native review"})
         self.assertEqual(self.edits(), [], "doctor without --fix must not edit")
 
         p, rep = self.doctor("--fix")
         self.assertTrue(rep["ok"], rep)
-        self.assertEqual(self.edits(), [["cron", "edit", "a1b2c3", *self.FIX]])
+        self.assertEqual(self.edits(), [self.FIX])
         self.assertTrue(all(c["fixed"] for c in rep["checks"] if c["status"] == "WARN"))
         # The edit landed in the store: ours fixed, the unrelated job untouched.
         ours, theirs = self.store_jobs()
         self.assertEqual((ours["monitor_script"], ours["deliver"], ours["failure_deliver"]),
-                         ("followup-wake.py", "local", "origin"))
+                         ("followup-wake.py", "local", "local"))
         self.assertEqual(theirs, other)
         # Idempotent: the job is now right, a second --fix leaves it alone.
         _, rep = self.doctor("--fix")
@@ -1255,13 +1230,14 @@ class Doctor(Home):
         self.assertEqual(len(self.edits()), 1)
         self.assertFalse(self.listed_via_cli())
 
-    def test_missing_wake_script_is_not_wired_in(self):
-        (self.home / "scripts" / "followup-wake.py").unlink()
-        self.set_jobs([self.job(monitor_script=None)])
+    def test_fix_reinstalls_missing_wake_script(self):
+        script = self.home / "scripts" / "followup-wake.py"
+        script.unlink()
+        self.set_jobs([self.job()])
         _, rep = self.doctor("--fix")
-        self.assertFalse(rep["ok"])
-        self.assertEqual(self.edits(), [])
-        self.assertTrue(any("cron edit a1b2c3" in c for c in rep["suggested_commands"]))
+        self.assertTrue(rep["ok"], rep)
+        self.assertEqual(self.edits(), [self.FIX])
+        self.assertTrue(script.is_file())
 
     def test_missing_script_file_fails(self):
         (self.home / "scripts" / "followup-digest.py").unlink()
@@ -1270,20 +1246,16 @@ class Doctor(Home):
         fails = [c["name"] for c in rep["checks"] if c["status"] == "FAIL"]
         self.assertEqual(fails, ["job a1b2c3: script file"])
 
-    def test_matches_by_prompt_or_chinese_name(self):
-        self.set_jobs([self.job(id="j1", name="x", script=None),
-                       self.job(id="j2", name="主动跟进", prompt="", script=None)])
+    def test_matches_legacy_prompt_and_chinese_name_when_script_is_unset(self):
+        self.set_jobs([self.job(id="j1", name="Custom job", script=None),
+                       self.job(id="j2", name="主动跟进", script=None)])
         _, rep = self.doctor()
-        self.assertEqual([j["id"] for j in rep["jobs"]], ["j1", "j2"])
-        self.assertIn("WARN", [c["status"] for c in rep["checks"] if c["name"] == "cron"])
+        self.assertEqual([j["id"] for j in rep["jobs"]], ["j2"])
 
     def test_no_job_prints_create_command_and_never_edits(self):
         p = self.run_cli(FOLLOWUPS, "doctor", "--fix")
         self.assertEqual(p.returncode, 1)
-        self.assertIn("hermes cron create", p.stdout)
-        for flag in ("--monitor-script followup-wake.py", "--script followup-digest.py",
-                     "--deliver local", "--failure-deliver origin"):
-            self.assertIn(flag, p.stdout)
+        self.assertIn("hermes followups-cron", p.stdout)
         self.assertEqual(self.edits(), [])
 
     def test_json_output_is_stable(self):
@@ -1310,7 +1282,7 @@ class Doctor(Home):
         self.assertEqual(p.returncode, 1)
         self.assertIn("[OK   ] settings.owner_id", p.stdout)
         self.assertIn("[WARN ] job j2: monitor_script", p.stdout)
-        self.assertIn("cron edit j2", p.stdout)
+        self.assertIn("hermes followups-cron --existing", p.stdout)
         self.assertIn("not ok", p.stdout)
         self.assertIn("主动跟进", p.stdout)  # the user's own job name, not translated
         self.assertIsNone(CJK.search(p.stdout.replace("主动跟进", "")), p.stdout)
@@ -1417,12 +1389,158 @@ class PluginCommandHome(Home):
         self.assertFalse((self.other / "plugin-data" / "hermes-autonomous" / "followups.db").exists())
 
 
-class ReadmeDisclosure(unittest.TestCase):
-    def test_both_readmes_disclose_agent_shell_and_decider(self):
-        for name in ("README.md", "README.zh-CN.md"):
-            text = (ROOT / name).read_text(encoding="utf-8")
-            for needle in ("hermes send", "hermes -z", "followups.py apply", "scripts/decide.py"):
-                self.assertIn(needle, text, f"{name}: {needle}")
+class NativeCron(Home):
+    """The cron review can use the board and DM without the agent's shell."""
+
+    def setUp(self):
+        super().setUp()
+        self.setup_owner()
+        self.plugin = load_plugin()
+        self.tools = {}
+        self.cli = {}
+        self.jobs = {"other": {"id": "other", "name": "Other cron", "prompt": "Check the mail"}}
+        self.execution = None
+        self.state = {}
+        self.frozen = {}
+        self.authority = types.SimpleNamespace(
+            runner=None, sessions={"review-session": types.SimpleNamespace(source=None)},
+        )
+        env = mock.patch.dict(os.environ, self.env, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        modules = mock.patch.dict(sys.modules, {"cron.jobs": types.SimpleNamespace(
+            list_jobs=lambda **_: list(self.jobs.values()),
+            update_job=self.update_job,
+        ), "cron.scheduler": types.SimpleNamespace(
+            create_job_with_scheduler_registration=self.create_job,
+            CronSchedulerRegistrationError=RuntimeError,
+        ), "gateway.session_cron": types.SimpleNamespace(
+            current_execution=lambda: (self.authority, "review-session",
+                                       self.execution.job_id, self.execution.execution_id),
+        ), "gateway.session_policy": types.SimpleNamespace(
+            policy_for_source=lambda *_: types.SimpleNamespace(
+                source="cron", request_json=json.dumps(self.frozen),
+            ),
+        ), "tools.web_tools": types.SimpleNamespace(
+            WEB_SEARCH_SCHEMA={}, WEB_EXTRACT_SCHEMA={},
+            check_web_api_key=lambda: True,
+            web_search_tool=None, web_extract_tool=None,
+        )})
+        modules.start()
+        self.addCleanup(modules.stop)
+        self.plugin.register(types.SimpleNamespace(
+            register_command=lambda *args, **kwargs: None,
+            register_tool=lambda name, handler, **_: self.tools.update({name: handler}),
+            register_cli_command=lambda name, help, setup_fn, handler_fn: self.cli.update(
+                {name: handler_fn}),
+            current_cron_execution=lambda: self.execution,
+            state=types.SimpleNamespace(get=self.state.get, set=self.state.__setitem__),
+        ))
+
+    def create_job(self, **fields):
+        self.jobs["review"] = {"id": "review", "state": "paused" if fields["paused"] else "scheduled",
+                               **fields}
+        return self.jobs["review"]
+
+    def update_job(self, job_id, fields):
+        self.jobs[job_id].update(fields)
+        return self.jobs[job_id]
+
+    def provision(self):
+        self.assertIn("followups-cron", self.cli, "native cron setup is missing")
+        self.cli["followups-cron"](types.SimpleNamespace(paused=True, existing=False))
+        self.execution = types.SimpleNamespace(job_id="review", execution_id="fire-1",
+                                               source="builtin", scheduled_instant="2026-01-01")
+        self.frozen = {"cron_job": dict(self.jobs["review"]), "extra_prompt": None}
+
+    def invoke(self, tool, args):
+        self.assertIn(tool, self.tools, "native follow-up tool is missing")
+        return json.loads(self.tools[tool](args))
+
+    def test_review_runs_with_only_web_and_followup_tools(self):
+        self.provision()
+        job = self.jobs["review"]
+        self.assertEqual(set(job["enabled_toolsets"]), {"hermes-autonomous", "no_mcp"})
+        self.assertEqual(job["deliver"], "local")
+        self.assertEqual(job["failure_deliver"], "local")
+        self.assertEqual(job["state"], "paused")
+        for key, source in (("script", "followup-digest.py"), ("monitor_script", "followup-wake.py")):
+            installed = self.home / "scripts" / job[key]
+            self.assertEqual(installed.read_bytes(), (ROOT / "cron" / source).read_bytes())
+
+    def test_existing_review_is_migrated_without_resuming_or_duplicating_it(self):
+        self.jobs["review"] = {"id": "review", "name": "proactive follow-ups", "state": "paused",
+                               "script": "followup-digest.py", "schedule": "0 10 * * *",
+                               "prompt": "Read /old/prompts/review.md and follow it"}
+        self.provision()
+        self.assertEqual(set(self.jobs), {"other", "review"})
+        self.assertEqual(self.jobs["review"]["schedule"], "0 10 * * *")
+        self.assertEqual(self.jobs["review"]["state"], "paused")
+        self.assertIsNone(self.jobs["other"].get("enabled_toolsets"))
+        self.assertTrue(self.invoke("followups_apply", {"document": {"watermark": WM0}})["ok"])
+
+    def test_review_writes_and_sends_without_agent_terminal(self):
+        self.provision()
+        result = self.invoke("followups_apply", {"document": {"watermark": WM0, "new_followups": [
+            {"key": "offhand", "why": "curiosity", "kind": "news", "subject": "Offhand",
+             "revisit_at": "+1h"},
+        ]}})
+        self.assertTrue(result["ok"], result)
+        c = self.db()
+        fid, subject = c.execute("SELECT id, subject FROM followups WHERE key='offhand'").fetchone()
+        self.assertEqual(subject, "Offhand")
+        c.execute("UPDATE followups SET revisit_at=? WHERE id=?", (WM0, fid))
+        c.commit()
+        payload = {"ids": [fid], "text": "Offhand published Linux support."}
+        first = self.invoke("followups_send", payload)
+        self.assertEqual((first["ok"], first["msg_id"]), (True, "m-1"))
+        self.assertFalse(self.invoke("followups_send", payload)["ok"])
+        self.assertEqual(c.execute("SELECT sent_msg_id FROM followups WHERE id=?", (fid,)).fetchone()[0],
+                         "m-1")
+        calls = [c for c in self.hermes_calls() if c[2:3] == ["send"]]
+        self.assertEqual(calls, [["--profile", "default", "send", "--to", f"telegram:{OWNER}",
+                                  "--json", "--file", "-"]])
+
+    def test_chat_and_unrelated_jobs_cannot_write_or_send(self):
+        self.provision()
+        fid = self.add("offhand", why="curiosity")
+        before = self.snapshot()
+        for job_id in (None, "other"):
+            with self.subTest(job_id=job_id):
+                self.execution = (types.SimpleNamespace(job_id=job_id, source="builtin",
+                                                        scheduled_instant="2026-01-01")
+                                  if job_id else None)
+                self.assertFalse(self.invoke("followups_apply", {"document": {"watermark": WM0}})["ok"])
+                self.assertFalse(self.invoke("followups_send", {"ids": [fid], "text": "Update"})["ok"])
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse(any("send" in c[:3] for c in self.hermes_calls()))
+
+    def test_manual_or_changed_review_cannot_write(self):
+        self.provision()
+        before = self.snapshot()
+        args = {"document": {"watermark": WM0}}
+        self.execution.scheduled_instant = None
+        self.assertFalse(self.invoke("followups_apply", args)["ok"])
+        self.execution.scheduled_instant = "2026-01-01"
+        self.frozen["extra_prompt"] = "Review a different topic."
+        self.assertFalse(self.invoke("followups_apply", args)["ok"])
+        self.frozen["extra_prompt"] = None
+        self.frozen["cron_job"]["enabled_toolsets"] = ["web"]
+        self.assertFalse(self.invoke("followups_apply", args)["ok"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_review_cannot_choose_a_recipient_or_a_source_file(self):
+        self.provision()
+        fid = self.add("offhand", why="curiosity")
+        self.assertFalse(self.invoke("followups_send", {
+            "ids": [fid], "text": "Update", "to": "telegram:9999",
+        })["ok"])
+        settings = self.home / "plugin-data/hermes-autonomous/settings.json"
+        self.assertFalse(self.invoke("followups_apply", {"file": str(settings)})["ok"])
+        self.assertFalse(self.invoke("followups_send", {
+            "ids": [fid], "text": "[[as_document]]",
+        })["ok"])
+        self.assertFalse(any("send" in c[:3] for c in self.hermes_calls()))
 
 
 if __name__ == "__main__":
@@ -1682,22 +1800,6 @@ class Gate(Home):
         self.assertIn("send_gate(", src)
 
 
-class PromptSend(unittest.TestCase):
-    TEXT = (ROOT / "prompts" / "review.md").read_text(encoding="utf-8")
-
-    def test_send_goes_through_the_helper(self):
-        s4 = self.TEXT.split("## 4.", 1)[1].split("## 5.", 1)[0]
-        self.assertIn("followups.py\" send --ids 12,15 <<'MSG'", s4)
-        self.assertNotIn("hermes send --to", self.TEXT)
-        self.assertIn("**Do not** work around it with your own `hermes send`", s4)
-        for gate in ("night", "cooldown", "muted", "at most 3 ids", "6 non-blank lines"):
-            self.assertIn(gate, s4)
-
-    def test_no_false_claim_about_state_db(self):
-        self.assertNotIn("not written to state.db", self.TEXT)
-        self.assertIn('"mirrored": true', self.TEXT)
-
-
 class OwnerOnlyCommand(Home):
     """/followups shows quotes from the owner's private chats: owner only."""
 
@@ -1949,12 +2051,6 @@ class NoAuthorPaths(unittest.TestCase):
                 self.assertNotIn('"opt"', src)
                 self.assertIn('home / "plugins" / "hermes-autonomous"', src)
                 self.assertIn("Path(__file__).resolve().parent.parent", src)
-
-    def test_review_prompt_plugin_root(self):
-        text = (ROOT / "prompts" / "review.md").read_text(encoding="utf-8")
-        self.assertIn("PLUGIN=${PLUGIN:-${HERMES_HOME:-$HOME/.hermes}/plugins/hermes-autonomous}",
-                      text)
-        self.assertNotIn("opt/hermes-autonomous", text)
 
     def test_decide_needs_hermes_on_path(self):
         src = (ROOT / "scripts" / "decide.py").read_text(encoding="utf-8")

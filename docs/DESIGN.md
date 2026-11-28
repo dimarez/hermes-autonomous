@@ -89,11 +89,11 @@ rc=2 拒绝（`refused=night|cooling|muted|not_due|too_many_ids|too_many_lines|�
    状态的输出必须字节稳定：不带时间戳、计数或会变的顺序。`held …` 只写原因、不写 id，压住期间就一直
    是同一行，不会每 15 分钟叫醒一次；状态真的变了（冷却结束、到了早上、新到期一项）输出才变。
 3. **send 记账**：被唤醒后，`--script followup-digest.py` 先把 `followups.py digest` 的 JSON 交给 agent
-   （`mode` / `may_send` / `held_reason` 与门卫读的是同一个 `send_gate`）。agent 按 `prompts/review.md`
-   判断，要发就调 `followups.py send`（见上节：唯一出口，拒绝即不发，通过即记账），最后用一次
-   `followups.py apply` 写回新跟进点、decisions、outcomes 和水位。
+   （`mode` / `may_send` / `held_reason` 与门卫读的是同一个 `send_gate`）。agent 按内嵌的 `prompts/review.md`
+   判断，用原生 `followups_send` 发送并记账，最后用 `followups_apply` 写回新跟进点、decisions、outcomes 和水位。
+   两个工具只接受这项 cron 自身的调用，不需要 agent 终端。
 
-- **投递**：job 用 `--deliver local`，正常 run 的最终回复不进聊天；只有 job 失败才 `--failure-deliver origin`
+- **投递**：普通输出和失败都保存在本地。只有发送工具通过门控后才会给配置好的收件人发私聊。
 - **开发输出**：`setup --dev-log` 打开后，最终回复是一段开发日志；默认 `[SILENT]`
 - **夜间**：23:00–08:00 门卫输出 `held night`（或 `capture`），`send` 拒绝；到期的攒到早上
 
@@ -114,8 +114,8 @@ log(id, run_at, kind, payload)
 
 v0.1 的那套任务队列（`autonomy_*` 工具 + 无人值守 tick）已经删掉：它会 spawn 一个全工具的
 headless 会话来执行没人当场批准的任务，既用不上，也过不了插件目录的审批规则（rule 12）。
-现在插件只有 `scripts/` 里几个本地脚本 + 一个 `/followups` 命令，自己不注册任何后台执行器；
-唯一的定时运行是用户自己用 `hermes cron create` 建的那个 job（`hermes cron list` 里看得到、可删）。
+插件不注册后台执行器；用户通过 `hermes followups-cron` 配置唯一的定时任务（可用 `hermes cron list` 查看）。
+该任务只开放网页查询与跟进工具，终端隔离保持原样。
 
 ## 已知风险
 

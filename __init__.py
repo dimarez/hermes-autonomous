@@ -1,9 +1,8 @@
 """hermes-autonomous — proactive follow-ups for Hermes Agent.
 
-The plugin is deliberately thin: one ``/followups`` command to look at and edit
-the board. Nothing runs on its own — the review loop is an ordinary Hermes cron
-job that runs ``scripts/followups.py digest`` and then follows
-``prompts/review.md``; the cheap wake gate is ``scripts/wake.py``.
+The review loop is a Hermes cron job. Hermes runs the wake and digest scripts
+before the model, and the review uses two narrowly scoped tools to update the
+board and send a gated DM. Neither tool uses the agent's terminal backend.
 
 No hooks, no background threads, no network calls, no credentials.
 """
@@ -14,9 +13,205 @@ import json
 import os
 import subprocess
 import sys
+from functools import lru_cache
+from inspect import isawaitable
 from pathlib import Path
+from shutil import copyfile
 
 SCRIPT = Path(__file__).resolve().parent / "scripts" / "followups.py"
+PLUGIN_DIR = SCRIPT.parent.parent
+TOOLSET = "hermes-autonomous"
+WAKE_SCRIPT = "followup-wake.py"
+DIGEST_SCRIPT = "followup-digest.py"
+JOB_NAME = "proactive follow-ups"
+JOB_ID_KEY = "review_job_id"
+
+
+@lru_cache(maxsize=1)
+def _review_prompt() -> str:
+    review = (PLUGIN_DIR / "prompts" / "review.md").read_text(encoding="utf-8").strip()
+    rubric = (PLUGIN_DIR / "prompts" / "decide.md").read_text(encoding="utf-8")
+    # The offline evaluator instructions are not for the web-enabled cron agent.
+    return f"{review}\n\n---\n\n{rubric.split('## Offline evaluation mode', 1)[0].strip()}"
+
+
+def _job_fields() -> dict:
+    return {
+        "prompt": _review_prompt(),
+        "script": DIGEST_SCRIPT,
+        "monitor_script": WAKE_SCRIPT,
+        "monitor_url": None,
+        "no_agent": False,
+        "deliver": "local",
+        "failure_deliver": "local",
+        "attach_to_session": False,
+        "enabled_toolsets": [TOOLSET, "no_mcp"],
+        "context_from": None,
+        "workdir": None,
+        "skills": [],
+    }
+
+
+def _is_followup_job(job: dict) -> bool:
+    return (Path(job.get("script") or "").name == DIGEST_SCRIPT
+            or job.get("name") in {JOB_NAME, "主动跟进"}
+            and "prompts/review.md" in (job.get("prompt") or ""))
+
+
+def _configure_cron(ctx, args) -> int:
+    from cron.jobs import list_jobs, update_job
+    from cron.scheduler import CronSchedulerRegistrationError, create_job_with_scheduler_registration
+
+    home = _hermes_home()
+    try:
+        target = _run_helper(["dm-target"], "", 20).strip()
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        target = ""
+    if not _owner_id(home).strip() or not target:
+        raise SystemExit("Configure the follow-up owner and DM target before scheduling reviews.")
+    existing = [job for job in list_jobs(include_disabled=True) if _is_followup_job(job)]
+    if args.existing and not existing:
+        raise SystemExit("No existing follow-up cron job to update.")
+    if len(existing) > 1:
+        raise SystemExit("Multiple follow-up cron jobs found; keep one before configuring it.")
+    fields = _job_fields()
+    scripts = Path(home) / "scripts"
+    scripts.mkdir(parents=True, exist_ok=True)
+    for name in (WAKE_SCRIPT, DIGEST_SCRIPT):
+        copyfile(PLUGIN_DIR / "cron" / name, scripts / name)
+    if existing:
+        job = update_job(existing[0]["id"], fields)
+        if job is None:
+            raise SystemExit("The follow-up cron job no longer exists.")
+    else:
+        try:
+            job = create_job_with_scheduler_registration(
+                schedule="*/15 * * * *", name=JOB_NAME, paused=args.paused, **fields,
+            )
+        except CronSchedulerRegistrationError as exc:
+            raise SystemExit(exc.user_message()) from None
+    ctx.state.set(JOB_ID_KEY, job["id"])
+    print(f"Follow-up cron: {job['id']} ({job['state']})")
+    return 0
+
+
+def _cron_parser(parser) -> None:
+    parser.add_argument("--paused", action="store_true",
+                        help="Create the job paused. An existing job keeps its current state.")
+    parser.add_argument("--existing", action="store_true",
+                        help="Only update an existing follow-up job; do not create one.")
+
+
+def _helper_env(home: str) -> dict[str, str]:
+    path = Path(home)
+    profile = path.name if path.parent.name == "profiles" else "default"
+    return {**os.environ, "HERMES_HOME": home, "AUTONOMY_CLI_PROFILE": profile}
+
+
+def _run_helper(args: list[str], stdin: str, timeout: int) -> str:
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), *args],
+        env=_helper_env(_hermes_home()),
+        input=stdin, capture_output=True, text=True, timeout=timeout,
+    )
+    if not result.stdout.strip():
+        raise ValueError(result.stderr.strip() or f"helper exited {result.returncode}")
+    return result.stdout
+
+
+def _tool_error(message: str) -> str:
+    return json.dumps({"ok": False, "error": message})
+
+
+def _authorized_review(ctx) -> bool:
+    execution = ctx.current_cron_execution()
+    if (execution is None or execution.source == "direct" or not execution.scheduled_instant
+            or execution.job_id != ctx.state.get(JOB_ID_KEY)):
+        return False
+    from gateway.session_cron import current_execution
+    from gateway.session_policy import policy_for_source
+
+    bound = current_execution()
+    if bound is None or bound[2:] != (execution.job_id, execution.execution_id):
+        return False
+    authority, session_id, _, _ = bound
+    policy = policy_for_source(authority.runner, authority.sessions[session_id].source)
+    if policy is None or policy.source != "cron":
+        return False
+    request = json.loads(policy.request_json)
+    job = request["cron_job"]
+    return (not request.get("extra_prompt") and job["id"] == execution.job_id
+            and all(job.get(key) == value for key, value in _job_fields().items()))
+
+
+def _send_tool(params: dict) -> str:
+    if set(params) != {"ids", "text"}:
+        return _tool_error("Expected only ids and text; the recipient is configured by the owner.")
+    ids, text = params["ids"], params["text"]
+    if not isinstance(ids, list) or not 1 <= len(ids) <= 3 or any(
+        type(item) is not int or item <= 0 for item in ids
+    ) or not isinstance(text, str):
+        return _tool_error("Expected 1–3 positive integer ids and a text message.")
+    # The Hermes send CLI interprets these as media directives, even with a stdin body.
+    if any(token in text for token in ("MEDIA:", "[[audio_as_voice]]", "[[as_document]]")):
+        return _tool_error("Follow-up messages are text-only; attachments are not accepted.")
+    return _run_helper(["send", "--ids", ",".join(map(str, ids))], text, 150)
+
+
+def _apply_tool(params: dict) -> str:
+    if set(params) != {"document"} or not isinstance(params["document"], dict):
+        return _tool_error("Expected a review document object; file paths are not accepted.")
+    return _run_helper(["apply"], json.dumps(params["document"], allow_nan=False), 30)
+
+
+def _guard_review(ctx, operation):
+    def handle(params, **_):
+        try:
+            if not _authorized_review(ctx):
+                return _tool_error("Only the configured follow-up cron review can use this tool.")
+            return operation(params)
+        except subprocess.TimeoutExpired:
+            return _tool_error("The helper timed out; its outcome is unknown. Do not retry this run.")
+        except (LookupError, OSError, RuntimeError, TypeError, ValueError):
+            return _tool_error("The follow-up helper could not complete the operation.")
+    return handle
+
+
+def _register_review_tool(ctx, name, operation, description, properties) -> None:
+    ctx.register_tool(
+        name=name, toolset=TOOLSET, handler=_guard_review(ctx, operation), description=description,
+        schema={"name": name, "description": description, "parameters": {
+            "type": "object", "properties": properties, "required": list(properties),
+            "additionalProperties": False,
+        }},
+    )
+
+
+def _register_web_tools(ctx) -> None:
+    from tools.web_tools import (WEB_EXTRACT_SCHEMA, WEB_SEARCH_SCHEMA, check_web_api_key,
+                                 web_extract_tool, web_search_tool)
+
+    def search(params):
+        return web_search_tool(params["query"], limit=params.get("limit", 5))
+
+    extract = _guard_review(ctx, lambda params: web_extract_tool(
+        params["urls"][:5], "markdown", char_limit=params.get("char_limit"),
+    ))
+
+    async def extract_async(params, **_):
+        result = extract(params)
+        return await result if isawaitable(result) else result
+
+    # Keep these in our own toolset: the generic `web` toolset can include an
+    # MCP server of the same name. Reuse Hermes' configured read-only backends.
+    ctx.register_tool(name="followups_web_search", toolset=TOOLSET,
+                      schema={**WEB_SEARCH_SCHEMA, "name": "followups_web_search",
+                              "description": "Search public sources using the configured web backend."},
+                      handler=_guard_review(ctx, search), check_fn=check_web_api_key)
+    ctx.register_tool(name="followups_web_extract", toolset=TOOLSET,
+                      schema={**WEB_EXTRACT_SCHEMA, "name": "followups_web_extract",
+                              "description": "Read public web pages using the configured web backend."},
+                      handler=extract_async, check_fn=check_web_api_key, is_async=True)
 
 
 def _hermes_home() -> str:
@@ -85,8 +280,8 @@ def _followups_command(raw_args: str) -> str:
     cmd += args[1:]
 
     try:
-        env = {**os.environ, "HERMES_HOME": home}
-        # doctor shells out to `hermes cron list/edit`; give it room.
+        env = _helper_env(home)
+        # Doctor can invoke Hermes to inspect or repair the review job.
         proc = subprocess.run(cmd, capture_output=True, text=True, env=env,
                               timeout=120 if sub == "doctor" else 20)
     except Exception as exc:  # noqa: BLE001 - a chat command must never raise
@@ -105,6 +300,18 @@ def register(ctx) -> None:
         description="Show or edit the proactive follow-up board (what I'm quietly tracking)",
         args_hint="[list|due|why|log|doctor [--fix]|close <id>|checked <id>]",
     )
+    ctx.register_cli_command("followups-cron", "Configure the proactive follow-up cron job",
+                             _cron_parser, lambda args: _configure_cron(ctx, args))
+    _register_review_tool(ctx, "followups_send", _send_tool,
+                          "Send a gated DM to the configured owner and record its delivery.", {
+                              "ids": {"type": "array", "items": {"type": "integer"}},
+                              "text": {"type": "string"},
+                          })
+    _register_review_tool(ctx, "followups_apply", _apply_tool,
+                          "Save the entire follow-up review and digest cursor in one transaction.", {
+                              "document": {"type": "object", "additionalProperties": True},
+                          })
+    _register_web_tools(ctx)
 
 
 __all__ = ["register"]

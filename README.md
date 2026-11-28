@@ -18,65 +18,36 @@ It is not a digest. It is not a task list. It does not require you to configure 
 
 ## Install
 
-You don't install anything. Just tell your agent:
-
-> Install the plugin `xiaok/hermes-autonomous`, enable it, configure it for this chat, and create the
-> review cron job.
-
-It installs the plugin, writes your local settings, copies the cron helpers and schedules the loop.
+This fork supports Hermes Agent 0.23.5+ with a Docker or other isolated terminal backend. Run setup from the **Hermes host**, in the profile that should own the review:
 Nothing identifying lives in this repo — your ids end up in
 `~/.hermes/plugin-data/hermes-autonomous/settings.json` (mode 0600), on your machine only.
 
-<details>
-<summary>Manual install — five commands (if your agent can't do it)</summary>
-
 ```bash
-hermes plugins install xiaok/hermes-autonomous --enable
-PLUGIN=~/.hermes/plugins/hermes-autonomous
-python3 $PLUGIN/scripts/followups.py setup --owner-id <id> --dm-target telegram:<id>
-cp $PLUGIN/cron/*.py ~/.hermes/scripts/
-hermes cron create "*/15 * * * *" "Read $PLUGIN/prompts/review.md and follow it" \
-  --name "proactive follow-ups" --monitor-script followup-wake.py \
-  --script followup-digest.py --deliver local --failure-deliver origin
+PROFILE=default  # Change this to the target Hermes profile.
+CONFIG_PATH=$(hermes --profile "$PROFILE" config path)
+export HERMES_HOME="${CONFIG_PATH%/*}"
+PLUGIN="$HERMES_HOME/plugins/hermes-autonomous"
+git clone --branch docker-safe-followups https://github.com/dimarez/hermes-autonomous.git "$PLUGIN"
+hermes --profile "$PROFILE" plugins enable hermes-autonomous
+# Set OWNER_ID and CHAT_ID to the user and private chat IDs in Telegram.
+python3 "$PLUGIN/scripts/followups.py" setup --owner-id "$OWNER_ID" --dm-target "telegram:$CHAT_ID"
+hermes --profile "$PROFILE" followups-cron
 ```
 
-- **`--monitor-script` is required.** It is the wake gate; leave it out and the agent runs
-  unconditionally every 15 minutes.
-- **`--deliver local`** keeps normal runs from posting anything to your chat — you only hear from the
-  job if it fails (`--failure-deliver origin`). The follow-ups themselves already reach you as DMs
-  via `hermes send`.
+- `hermes followups-cron` installs the wake/digest scripts and sets up the review with only the web and follow-up tools; it does not expose the agent's terminal or MCP servers. Set up Hermes web search/extraction to let reviews verify external updates.
+- Both normal results and failures stay in the cron log. Only a gated DM to the configured target leaves the job. Use `hermes followups-cron --paused` to stage a new job without scheduling it, and `hermes cron resume <job-id>` to enable it. Existing jobs keep their schedule and paused/running state.
+- Only scheduled occurrences can use these tools. Manually running the job with extra instructions does not grant access to the board or send operation.
 - Optional debug switch: `followups.py setup --dev-log` makes each run reply with a short developer
   log (off by default; `--no-dev-log` turns it back off).
 
 Don't know your Telegram id? Message [@userinfobot](https://t.me/userinfobot), or ask Hermes — it can
 read the id of the conversation it is in.
 
-</details>
-
-<details>
-<summary>From source (development)</summary>
-
-```bash
-git clone https://github.com/xiaok/hermes-autonomous.git ~/opt/hermes-autonomous
-ln -s ~/opt/hermes-autonomous ~/.hermes/plugins/hermes-autonomous
-hermes plugins enable hermes-autonomous
-python3 ~/opt/hermes-autonomous/scripts/followups.py setup --owner-id … --dm-target …
-```
-
-</details>
-
 ### Upgrade
 
-```bash
-hermes plugins update hermes-autonomous
-PLUGIN=~/.hermes/plugins/hermes-autonomous
-python3 $PLUGIN/scripts/followups.py doctor --fix
-```
-
-Jobs created by older versions may lack `--monitor-script` (the agent then runs every 15 minutes no
-matter what) or use `--deliver origin` (every run posts its final reply to your chat). `doctor --fix`
-corrects the job in place with `hermes cron edit` — it never deletes or recreates it. If there is no
-job at all, it prints the commands to create one. Without `--fix` it only reports.
+Update the checkout of this fork, then run `hermes followups-cron --existing`. This refreshes the
+embedded review instructions and migrates an existing job in place. Use `followups.py doctor` to
+check the current setup; `doctor --fix` repairs a single detected job without creating a new one.
 
 ---
 
@@ -160,27 +131,20 @@ The conversations in `scenarios/` are made-up examples; they do not belong to an
 - **Reads** the Hermes session database `~/.hermes/state.db` — read-only, only sessions owned by your
   user id: user and assistant turns in your DM; group, thread, forum and channel sessions (all
   members' messages) only with `include_groups`.
-- **Reads** Hermes' cron job store `~/.hermes/cron/jobs.json` (read-only) when `doctor` runs — also
-  once at the end of `setup` — to find this plugin's job. If the store can't be read it falls back to
-  `hermes cron list`. Besides that it reads only its own settings.
+- **Reads** Hermes' cron job store when `doctor` checks setup. Native tools verify the scheduler's
+  frozen job definition rather than trusting model-supplied arguments.
 - **Writes** its own data directory `~/.hermes/plugin-data/hermes-autonomous/`
-  (SQLite board + `settings.json`, mode 0600; plus a `send.lock` file).
-- **Copies** the two cron helpers (`cron/followup-wake.py`, `cron/followup-digest.py`) into
-  `~/.hermes/scripts/` at install time — your agent does this, or you do with the `cp` above. That is
-  where the job's `--script` / `--monitor-script` names are looked up.
-- **Modifies its own cron job** with `doctor --fix`: `hermes cron edit <id> --monitor-script … --deliver
-  local --failure-deliver origin` on the job it recognises as this plugin's. Never another job, never
-  delete or recreate; without `--fix` it only reports.
-- **Network**: the plugin code makes no requests. During a review your agent may look things up
-  (weather, prices, news) using Hermes' own tools — that traffic belongs to Hermes, not to this plugin.
-- **Shell**: `/followups` runs one local Python helper (`scripts/followups.py`) with
-  `sys.executable`; the cron helpers are plain Python. `followups.py` starts `hermes` in two places:
-  `doctor` (`hermes cron list` as the fallback above, `hermes cron edit` with `--fix`) and
-  `followups.py send`, which runs `hermes send` to deliver the DM after its gates pass. During a review
-  the agent itself uses its terminal tool to run this plugin's helpers (`followups.py digest`,
-  `followups.py send`, `followups.py apply`, …). The offline tool `scripts/decide.py` calls `hermes -z`
-  for one tool-less model call — only when you run it yourself. No hook, no background thread, no
-  approval bypass.
+  (SQLite board, settings, the authorized job ID, and a send lock).
+- **Configures cron**: `hermes followups-cron` installs the two script helpers under the active
+  profile's `scripts/` directory and creates or updates only the follow-up job. `doctor --fix`
+  delegates to this command with `--existing`.
+- **Network**: reviews can use the configured Hermes web backend for public lookups.
+  `followups_send` checks the existing delivery limits and calls `hermes send` for text-only
+  messages to the configured recipient in the same profile.
+- **Execution**: the scheduler runs the wake and digest scripts on the host. `followups_apply` and
+  `followups_send` call the existing helpers on the Hermes host without shell interpretation or
+  mounting the profile into the agent's Docker sandbox. The offline `scripts/decide.py` calls
+  `hermes -z` for a tool-less evaluation only when run manually.
 - **Credentials**: none. Your Telegram ids live in the plugin's own `settings.json` (0600) — not in
   `.env`, `auth.json` or any keychain.
 - No telemetry, no analytics.
@@ -191,6 +155,6 @@ The conversations in `scenarios/` are made-up examples; they do not belong to an
 [Research](docs/RESEARCH.md) (Chinese) · [Decider](docs/DECIDER.md) (Chinese) ·
 [Teardown](docs/teardown.md) (Chinese)
 
-Tested with Hermes Agent 0.22.2 (`requires_hermes: ">=0.22.2"`).
+Requires Hermes Agent 0.23.5 or later.
 
 MIT.

@@ -28,7 +28,6 @@ import argparse
 import json
 import os
 import re
-import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -1022,14 +1021,12 @@ def cmd_log(_args) -> int:
 
 # -- doctor ------------------------------------------------------------------
 # Upgrades have no post-update hook, so old installs keep whatever cron job the
-# README of the day told them to create. doctor finds that job and, with --fix,
-# edits it in place. It never creates, removes or recreates a job.
+# older versions asked users to create. doctor can migrate that job in place.
 
-PLUGIN_DIR = Path(__file__).resolve().parent.parent
-WAKE_SCRIPT = "followup-wake.py"
 DIGEST_SCRIPT = "followup-digest.py"
 JOB_NAMES = ("proactive follow-ups", "主动跟进")
-FIX_ARGS = ("--monitor-script", WAKE_SCRIPT, "--deliver", "local", "--failure-deliver", "origin")
+CONFIGURE_CRON = "hermes followups-cron"
+NATIVE_TOOLSETS = {"hermes-autonomous", "no_mcp"}
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -1043,6 +1040,9 @@ def _hermes(*args: str, timeout: float = 30, stdin: str | None = None) -> tuple[
     exe = shutil.which("hermes")
     if not exe:
         return 127, "", "hermes not found on PATH"
+    profile = os.environ.get("AUTONOMY_CLI_PROFILE")
+    if profile:
+        args = ("--profile", profile, *args)
     try:
         p = subprocess.run([exe, *args], capture_output=True, text=True, timeout=timeout,
                            input=stdin if stdin is not None else "")
@@ -1127,33 +1127,16 @@ def _norm_job(j: dict) -> dict:
         "script": s(g("script")),
         "monitor_script": s(g("monitor_script", "monitor", "monitorScript")),
         "deliver": s(g("deliver", "delivery")),
+        "enabled_toolsets": s(g("enabled_toolsets")),
         "failure_deliver": s(g("failure_deliver", "failureDeliver")),
     }
 
 
 def _is_ours(job: dict) -> bool:
-    name = job["name"].lower()
-    return ("prompts/review.md" in job["prompt"]
-            or Path(job["script"]).name == DIGEST_SCRIPT
-            or any(n in name for n in JOB_NAMES))
+    return (Path(job["script"]).name == DIGEST_SCRIPT
+            or job["name"] in JOB_NAMES and "prompts/review.md" in job["prompt"])
 
 
-def _cmd(argv) -> str:
-    return " ".join(shlex.quote(a) for a in argv)
-
-
-def _create_commands() -> list[str]:
-    scripts = _hermes_home() / "scripts"
-    return [
-        f"mkdir -p {shlex.quote(str(scripts))} && cp {shlex.quote(str(PLUGIN_DIR / 'cron'))}/*.py "
-        f"{shlex.quote(str(scripts))}/",
-        # The prompt is positional on `hermes cron create`; --prompt is not a flag.
-        _cmd(["hermes", "cron", "create", "*/15 * * * *",
-              f"Read {PLUGIN_DIR / 'prompts' / 'review.md'} and follow it",
-              "--name", JOB_NAMES[0], "--monitor-script", WAKE_SCRIPT,
-              "--script", DIGEST_SCRIPT, "--deliver", "local",
-              "--failure-deliver", "origin"]),
-    ]
 
 
 def _doctor(fix: bool) -> dict:
@@ -1191,7 +1174,7 @@ def _doctor(fix: bool) -> dict:
         if not jobs:
             check("cron", "WARN", "no follow-up cron job found: nothing will ever run. Create it with "
                                   "the commands below")
-            suggest += _create_commands()
+            suggest.append(CONFIGURE_CRON)
         elif len(jobs) > 1:
             check("cron", "WARN", f"{len(jobs)} follow-up jobs found ({', '.join(j['id'] for j in jobs)}): "
                                   "the review runs once per job. Remove the extras with "
@@ -1218,6 +1201,10 @@ def _doctor(fix: bool) -> dict:
             broken.append(check(f"job {jid}: deliver", "WARN",
                                 f"deliver={job['deliver']}: every normal run posts its final reply to "
                                 "that chat; use local"))
+        toolsets = set(job["enabled_toolsets"].split(","))
+        if toolsets != NATIVE_TOOLSETS or job["failure_deliver"] not in ("", "local"):
+            broken.append(check(f"job {jid}: native review", "WARN",
+                                "configure native follow-up and web tools with local delivery"))
         for field in ("script", "monitor_script"):
             val = job[field]
             if not val:
@@ -1227,27 +1214,21 @@ def _doctor(fix: bool) -> dict:
             if path.exists():
                 check(f"job {jid}: {field} file", "OK", str(path))
             else:
-                check(f"job {jid}: {field} file", "FAIL",
-                      f"{path} does not exist: the job fails every run. Copy the helpers back")
-                suggest.append(_create_commands()[0])
+                broken.append(check(f"job {jid}: {field} file", "FAIL", f"{path} does not exist"))
         if not broken:
             continue
-        edit = ["hermes", "cron", "edit", jid, *FIX_ARGS]
-        # Pointing the job at a monitor script that is not there would make every
-        # run fail (and --failure-deliver origin would then post that every 15 min).
-        wake_ok = (scripts / WAKE_SCRIPT).exists()
-        if not fix or not job["id"] or not wake_ok:
-            if not wake_ok:
-                suggest.append(_create_commands()[0])
-            suggest.append(_cmd(edit))
+        edit = f"{CONFIGURE_CRON} --existing"
+        if not fix or len(jobs) != 1:
+            if len(jobs) == 1:
+                suggest.append(edit)
             continue
-        rc, out, err = _hermes(*edit[1:])
+        rc, out, err = _hermes("followups-cron", "--existing")
         for c in broken:
             c["fixed"] = rc == 0
-            c["detail"] += (f" — fixed: {_cmd(edit)}" if rc == 0 else
-                            f" — fix failed ({_last_line(err, out) or f'exit {rc}'}): {_cmd(edit)}")
+            c["detail"] += (f" — fixed: {edit}" if rc == 0 else
+                            f" — fix failed ({_last_line(err, out) or f'exit {rc}'}): {edit}")
         if rc != 0:
-            suggest.append(_cmd(edit))
+            suggest.append(edit)
 
     ok = all(c["status"] == "OK" or c["fixed"] for c in checks)
     return {"ok": ok, "checks": checks, "jobs": jobs,
@@ -1266,7 +1247,7 @@ def cmd_doctor(args) -> int:
             print("\nRun:" if not args.fix else "\nCould not fix automatically; run:")
             for cmd in rep["suggested_commands"]:
                 print(f"  {cmd}")
-            if not args.fix and any(" cron edit " in c for c in rep["suggested_commands"]):
+            if not args.fix and f"{CONFIGURE_CRON} --existing" in rep["suggested_commands"]:
                 print("  (or: followups.py doctor --fix)")
         print("\nok" if rep["ok"] else "\nnot ok")
     return 0 if rep["ok"] else 1

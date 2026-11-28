@@ -14,56 +14,32 @@
 
 ## 安装
 
-你不用装任何东西，直接跟你的 agent 说：
-
-> 帮我装插件 `xiaok/hermes-autonomous` 并启用，配好当前这个会话，然后建好复盘的定时任务。
-
-它会自己完成安装、写本地配置、拷 cron 脚本、建好任务。仓库里不存任何身份信息——你的 id 只落在本机的
+此分支支持 Hermes Agent 0.23.5+，无需关闭 Docker 终端隔离。请在 **Hermes 主机**上使用目标 profile 运行以下命令。仓库里不存任何身份信息，你的 ID 只落在本机的
 `~/.hermes/plugin-data/hermes-autonomous/settings.json`（权限 0600）。
 
-<details>
-<summary>手动安装 —— 五条命令（agent 搞不定时再用）</summary>
-
 ```bash
-hermes plugins install xiaok/hermes-autonomous --enable
-PLUGIN=~/.hermes/plugins/hermes-autonomous
-python3 $PLUGIN/scripts/followups.py setup --owner-id <your Telegram user id> --dm-target telegram:<chat_id>
-cp $PLUGIN/cron/*.py ~/.hermes/scripts/
-hermes cron create "*/15 * * * *" "Read $PLUGIN/prompts/review.md and follow it" \
-  --name "proactive follow-ups" --monitor-script followup-wake.py \
-  --script followup-digest.py --deliver local --failure-deliver origin
+PROFILE=default  # 改为目标 Hermes profile。
+CONFIG_PATH=$(hermes --profile "$PROFILE" config path)
+export HERMES_HOME="${CONFIG_PATH%/*}"
+PLUGIN="$HERMES_HOME/plugins/hermes-autonomous"
+git clone --branch docker-safe-followups https://github.com/dimarez/hermes-autonomous.git "$PLUGIN"
+hermes --profile "$PROFILE" plugins enable hermes-autonomous
+# 设置 OWNER_ID 和 CHAT_ID 为你的 Telegram 用户和私聊 ID。
+python3 "$PLUGIN/scripts/followups.py" setup --owner-id "$OWNER_ID" --dm-target "telegram:$CHAT_ID"
+hermes --profile "$PROFILE" followups-cron
 ```
 
-- **`--monitor-script` 是必需的。** 它是唤醒门；漏了它，就是每 15 分钟无条件跑一次 agent。
-- **`--deliver local`** 让正常 run 不往聊天里发任何东西，只有 job 失败才通知你（`--failure-deliver origin`）。
-  跟进消息本来就通过 `hermes send` 走私聊发给你。
+- `hermes followups-cron` 安装唤醒和摘要脚本，复盘只使用网页工具和两个跟进工具，不开放终端或 MCP。要核查外部消息，需要配置 Hermes 网页搜索与提取。
+- 普通结果与失败都存在本地 cron 日志。只有经过门控的私聊消息会发给配置的收件人。首次创建可用 `hermes followups-cron --paused` 暂停，随后用 `hermes cron resume <job-id>` 启用。现有任务保留原有计划和状态。
+- 只有按计划触发的复盘可以调用这些工具，手动运行不能写跟进表或发私聊。
 - 可选调试开关：`followups.py setup --dev-log` 让每次 run 回一段开发日志（默认关；`--no-dev-log` 关掉）。
 
 不知道自己的 id？找 [@userinfobot](https://t.me/userinfobot)，或者直接问 Hermes——它知道当前会话的 id。
 
-</details>
-
-<details>
-<summary>从源码安装（开发用）</summary>
-
-```bash
-git clone https://github.com/xiaok/hermes-autonomous.git ~/opt/hermes-autonomous
-ln -s ~/opt/hermes-autonomous ~/.hermes/plugins/hermes-autonomous
-hermes plugins enable hermes-autonomous
-python3 ~/opt/hermes-autonomous/scripts/followups.py setup --owner-id … --dm-target …
-```
-
-</details>
 
 ### 升级
 
-```bash
-hermes plugins update hermes-autonomous
-PLUGIN=~/.hermes/plugins/hermes-autonomous
-python3 $PLUGIN/scripts/followups.py doctor --fix
-```
-
-老版本建的 job 可能缺 `--monitor-script`（于是每 15 分钟无条件跑一次 agent），或者用了 `--deliver origin`（每次 run 的最终回复都会投到聊天里）。`doctor --fix` 会用 `hermes cron edit` 原地修正，不删除、不重建 job；一个 job 都没有时，它会打印创建命令。不带 `--fix` 只检查、不改动。
+更新这个分支后运行 `hermes followups-cron --existing`，把新复盘提示和工具配置写入现有任务。`followups.py doctor` 只检查；`doctor --fix` 原地更新唯一匹配的任务，不创建新任务。
 
 ---
 
@@ -121,12 +97,11 @@ python3 $PLUGIN/scripts/followups.py doctor --fix
 ## 它碰了什么（披露）
 
 - **读**：Hermes 的会话库 `~/.hermes/state.db`，只读，且只读属于你 user id 的会话：私聊里的用户与助手消息；群聊、话题（thread）、论坛话题（forum）与频道（channel）会话（含其他成员的消息）仅在打开 `include_groups` 后读取。
-- **读**：运行 `doctor` 时（`setup` 结束时也会跑一次）只读 Hermes 的定时任务库 `~/.hermes/cron/jobs.json`，用来找到本插件的 job；读不了时退回 `hermes cron list`。除此之外只读自己的配置。
-- **写**：自己的数据目录 `~/.hermes/plugin-data/hermes-autonomous/`（SQLite 跟进表 + `settings.json`，权限 0600；另有一个 `send.lock` 文件）。
-- **拷贝**：安装时把两个 cron 脚本（`cron/followup-wake.py`、`cron/followup-digest.py`）复制到 `~/.hermes/scripts/`——由 agent 完成，或你按上面的 `cp` 手动做。job 的 `--script` / `--monitor-script` 就是在这个目录里找的。
-- **改自己的 cron job**：`doctor --fix` 会对它认出是本插件的那个 job 执行 `hermes cron edit <id> --monitor-script … --deliver local --failure-deliver origin`。不碰别的 job，不删除、不重建；不带 `--fix` 只报告。
-- **网络**：插件代码本身不发任何请求。复盘时 agent 可能用 Hermes 自带工具查天气/价格/新闻——那是 Hermes 的流量，不是这个插件的。
-- **Shell**：`/followups` 只用 `sys.executable` 跑一个本地 Python 脚本；cron 那侧也是纯 Python。`followups.py` 只在两处起 `hermes` 子进程：`doctor`（上面说的 `hermes cron list` 兜底，加 `--fix` 时的 `hermes cron edit`），以及 `followups.py send`——门控通过后由它调用 `hermes send` 把消息发到你的私聊。复盘时 agent 会用它的终端工具执行本插件的 helper（`followups.py digest`、`followups.py send`、`followups.py apply` 等）。离线工具 `scripts/decide.py` 会调用 `hermes -z` 跑一次无工具的模型调用——仅当你主动运行它时。不注册 hook、没有后台线程、不绕过审批。
+- **读**：`doctor` 检查 Hermes 定时任务库；原生工具用调度器保存的本次任务定义检查权限。
+- **写**：自己的数据目录 `~/.hermes/plugin-data/hermes-autonomous/`（SQLite 跟进表、配置、授权任务 ID 及 `send.lock`）。
+- **配置 cron**：`hermes followups-cron` 将唤醒和摘要脚本装到当前 profile 的 `scripts/`，只创建或更新跟进任务。`doctor --fix` 用 `--existing` 调用此命令。
+- **网络**：复盘使用 Hermes 已配置的网页后端查询公开信息。`followups_send` 通过发送门控后，用同一个 profile 把纯文字发给配置的收件人，不发送附件。
+- **执行**：调度器在主机上运行唤醒和摘要脚本。`followups_send` 和 `followups_apply` 在 Hermes 主机运行固定的 Python 操作，不解释 shell 命令，也不向 Docker 容器挂载 profile。离线 `scripts/decide.py` 仍仅在手动运行时用 `hermes -z` 调用模型。
 - **凭据**：没有。Telegram id 存在插件自己的 `settings.json`（0600），不读 `.env`、`auth.json` 或钥匙串。
 - 无遥测、无统计上报。
 
@@ -135,6 +110,6 @@ python3 $PLUGIN/scripts/followups.py doctor --fix
 [English](README.md) · [设计](docs/DESIGN.md)（中文） · [调研](docs/RESEARCH.md)（中文） ·
 [判断规范](docs/DECIDER.md)（中文） · [产品拆解](docs/teardown.md)（中文）
 
-已在 Hermes Agent 0.22.2 上验证（`requires_hermes: ">=0.22.2"`）。
+需要 Hermes Agent 0.23.5 或更高版本。
 
 MIT。
