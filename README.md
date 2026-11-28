@@ -34,7 +34,7 @@ python3 "$PLUGIN/scripts/followups.py" setup --owner-id "$OWNER_ID" --dm-target 
 hermes --profile "$PROFILE" followups-cron
 ```
 
-- `hermes followups-cron` installs the wake/digest scripts and sets up the review with only the web and follow-up tools; it does not expose the agent's terminal or MCP servers. Set up Hermes web search/extraction to let reviews verify external updates.
+- `hermes followups-cron` installs the wake/digest scripts and limits the review to the plugin's tools. It never exposes the terminal or raw MCP tools to the model. Set up Hermes web search/extraction to let reviews verify public updates.
 - Both normal results and failures stay in the cron log. Only a gated DM to the configured target leaves the job. Use `hermes followups-cron --paused` to stage a new job without scheduling it, and `hermes cron resume <job-id>` to enable it. Existing jobs keep their schedule and paused/running state.
 - Only scheduled occurrences can use these tools. Manually running the job with extra instructions does not grant access to the board or send operation.
 - Optional debug switch: `followups.py setup --dev-log` makes each run reply with a short developer
@@ -42,6 +42,25 @@ hermes --profile "$PROFILE" followups-cron
 
 Don't know your Telegram id? Message [@userinfobot](https://t.me/userinfobot), or ask Hermes — it can
 read the id of the conversation it is in.
+
+### Optional: read tracked flights from byAir
+
+If your Hermes profile already has an authenticated MCP server named `byAir`, opt in to a
+single read-only operation by adding the following fields to the existing plugin entry
+in that profile (merge them into your config; do not replace other entries):
+
+```yaml
+plugins:
+  entries:
+    hermes-autonomous:
+      mcp_allowlist: [byAir]
+      settings:
+        read_sources: [byair]
+```
+
+The review can then read status for up to ten of your own active trips. It cannot list
+friends' trips, modify bookings, or manage tracked flights. Mail and calendar are not
+connected. With no opt-in the plugin continues to use only web sources.
 
 ### Upgrade
 

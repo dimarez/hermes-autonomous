@@ -29,13 +29,18 @@ python3 "$PLUGIN/scripts/followups.py" setup --owner-id "$OWNER_ID" --dm-target 
 hermes --profile "$PROFILE" followups-cron
 ```
 
-- `hermes followups-cron` 安装唤醒和摘要脚本，复盘只使用网页工具和两个跟进工具，不开放终端或 MCP。要核查外部消息，需要配置 Hermes 网页搜索与提取。
+- `hermes followups-cron` 安装唤醒和摘要脚本，复盘只使用插件开放的工具，不开放终端或原始 MCP 工具。要核查公开消息，需要配置 Hermes 网页搜索与提取。
 - 普通结果与失败都存在本地 cron 日志。只有经过门控的私聊消息会发给配置的收件人。首次创建可用 `hermes followups-cron --paused` 暂停，随后用 `hermes cron resume <job-id>` 启用。现有任务保留原有计划和状态。
 - 只有按计划触发的复盘可以调用这些工具，手动运行不能写跟进表或发私聊。
 - 可选调试开关：`followups.py setup --dev-log` 让每次 run 回一段开发日志（默认关；`--no-dev-log` 关掉）。
 
 不知道自己的 id？找 [@userinfobot](https://t.me/userinfobot)，或者直接问 Hermes——它知道当前会话的 id。
 
+
+可选：如果当前 profile 已配置并授权名为 `byAir` 的 MCP，可在
+`plugins.entries.hermes-autonomous` 下设置 `mcp_allowlist: [byAir]` 和
+`settings.read_sources: [byair]`。复盘最多只读十个自己的活动行程与航班状态，
+不会读取好友行程或修改预订。没有启用时仍只使用网页来源。
 
 ### 升级
 

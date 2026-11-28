@@ -1,6 +1,6 @@
 name: hermes-autonomous
 kind: standalone
-version: "0.7.3+docker.1"
+version: "0.7.3+docker.2"
 description: "Proactive follow-ups for Hermes: it reviews recent conversations, finds things worth returning to (care / utility / risk / curiosity), then stays silent, acts and reports, or asks — with hard noise limits."
 author: xiaok
 update_url: https://github.com/dimarez/hermes-autonomous
@@ -12,3 +12,4 @@ provides_tools:
   - followups_apply
   - followups_web_search
   - followups_web_extract
+  - followups_read_active_trips

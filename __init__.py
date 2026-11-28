@@ -177,9 +177,10 @@ def _guard_review(ctx, operation):
     return handle
 
 
-def _register_review_tool(ctx, name, operation, description, properties) -> None:
+def _register_review_tool(ctx, name, operation, description, properties, *, check_fn=None) -> None:
     ctx.register_tool(
         name=name, toolset=TOOLSET, handler=_guard_review(ctx, operation), description=description,
+        check_fn=check_fn,
         schema={"name": name, "description": description, "parameters": {
             "type": "object", "properties": properties, "required": list(properties),
             "additionalProperties": False,
@@ -212,6 +213,33 @@ def _register_web_tools(ctx) -> None:
                       schema={**WEB_EXTRACT_SCHEMA, "name": "followups_web_extract",
                               "description": "Read public web pages using the configured web backend."},
                       handler=extract_async, check_fn=check_web_api_key, is_async=True)
+
+
+def _register_travel_tool(ctx) -> None:
+    def enabled():
+        sources = ctx.get_config("read_sources", [])
+        return isinstance(sources, list) and "byair" in sources
+
+    def read_active_trips(params):
+        if params:
+            return _tool_error("This tool only reads your own active trips and takes no arguments.")
+        if not enabled():
+            return _tool_error("byAir is not enabled for follow-up reviews.")
+        # A fresh cron worker may not have a connection because raw MCP tools
+        # are excluded from the model's catalog. Discover only this server.
+        from tools.mcp_tool_discovery import discover_mcp_tools
+
+        discover_mcp_tools(allowed_mcp_names=["byAir"])
+        return json.dumps(ctx.call_mcp("byAir", "byair_list_trips", {
+            "status": "active", "ownership": "mine", "limit": 10,
+        }, timeout=20), ensure_ascii=False)
+
+    _register_review_tool(
+        ctx, "followups_read_active_trips", read_active_trips,
+        "Read up to ten of the owner's active byAir trips and tracked-flight statuses. "
+        "Does not read friends' trips or change anything.",
+        {}, check_fn=enabled,
+    )
 
 
 def _hermes_home() -> str:
@@ -312,6 +340,7 @@ def register(ctx) -> None:
                               "document": {"type": "object", "additionalProperties": True},
                           })
     _register_web_tools(ctx)
+    _register_travel_tool(ctx)
 
 
 __all__ = ["register"]

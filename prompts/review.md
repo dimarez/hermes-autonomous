@@ -11,6 +11,7 @@ Words meant for the owner go only through `followups_send` (§4), never into the
 
 Use the native tools `followups_send` (the only external action; delivers to the configured owner and records delivery) and `followups_apply` (saves the whole review). You do not need a terminal or access to Hermes files. Never deliver a DM through another tool.
 Use `followups_web_search` and `followups_web_extract` for public web lookups. If Hermes exposes the tools as deferred, retrieve their schemas with `tool_describe` and invoke them through `tool_call` instead of a terminal.
+If available, `followups_read_active_trips` can verify the status of a flight in the owner's byAir trips. Use it only when a travel follow-up calls for it. Match flight number, route and date before reporting a change; use the computed status rather than guessing from the provider's raw phase. A missing trip, error or truncated response is not evidence of a change.
 
 **Write to the store exactly once per round**: call `followups_apply` once at the end with the document in §5. It writes the whole review in one transaction. If it reports a validation error or rollback, correct the document and apply it again.
 
@@ -66,7 +67,7 @@ For each item with `due=true` and `held=false`:
 
    "No reply" by itself is not a reason to resend. To send again, the new message must carry information not in `sent_text`.
 
-1. **Gather evidence first** (read-only, cheap, at most 3 tool calls): use web search or extraction for public facts such as news, software releases, weather or prices.
+1. **Gather evidence first** (read-only, cheap, at most 3 tool calls): use web search or extraction for public facts such as news, software releases, weather or prices; for tracked trips you may consult byAir if enabled. Do not put private itinerary or booking data into public web queries.
    Never make up live data. Without evidence, omit the unverified claim or stay silent.
 2. **Score**: the decision rules appended below are the authority for scoring; the two lines are independent. Quick reference:
 

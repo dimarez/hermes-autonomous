@@ -1402,6 +1402,9 @@ class NativeCron(Home):
         self.execution = None
         self.state = {}
         self.frozen = {}
+        self.read_sources = []
+        self.mcp = mock.Mock(return_value={"ok": True, "result": []})
+        self.discover_mcp = mock.Mock(return_value=[])
         self.authority = types.SimpleNamespace(
             runner=None, sessions={"review-session": types.SimpleNamespace(source=None)},
         )
@@ -1428,12 +1431,19 @@ class NativeCron(Home):
         )})
         modules.start()
         self.addCleanup(modules.stop)
+        discovery = mock.patch.dict(sys.modules, {"tools.mcp_tool_discovery": types.SimpleNamespace(
+            discover_mcp_tools=self.discover_mcp,
+        )})
+        discovery.start()
+        self.addCleanup(discovery.stop)
         self.plugin.register(types.SimpleNamespace(
             register_command=lambda *args, **kwargs: None,
             register_tool=lambda name, handler, **_: self.tools.update({name: handler}),
             register_cli_command=lambda name, help, setup_fn, handler_fn: self.cli.update(
                 {name: handler_fn}),
             current_cron_execution=lambda: self.execution,
+            get_config=lambda key, default: self.read_sources if key == "read_sources" else default,
+            call_mcp=self.mcp,
             state=types.SimpleNamespace(get=self.state.get, set=self.state.__setitem__),
         ))
 
@@ -1541,6 +1551,26 @@ class NativeCron(Home):
             "ids": [fid], "text": "[[as_document]]",
         })["ok"])
         self.assertFalse(any("send" in c[:3] for c in self.hermes_calls()))
+
+    def test_trips_need_opt_in_and_scheduled_review(self):
+        self.assertFalse(self.invoke("followups_read_active_trips", {})["ok"])
+        self.provision()
+        self.assertFalse(self.invoke("followups_read_active_trips", {})["ok"])
+        self.mcp.assert_not_called()
+        self.discover_mcp.assert_not_called()
+        self.read_sources = ["byair"]
+        self.assertTrue(self.invoke("followups_read_active_trips", {})["ok"])
+        self.mcp.assert_called_once_with("byAir", "byair_list_trips", {
+            "status": "active", "ownership": "mine", "limit": 10,
+        }, timeout=20)
+        self.discover_mcp.assert_called_once_with(allowed_mcp_names=["byAir"])
+
+    def test_trips_cannot_read_other_peoples_itineraries(self):
+        self.provision()
+        self.read_sources = ["byair"]
+        self.assertFalse(self.invoke("followups_read_active_trips", {"ownership": "all"})["ok"])
+        self.mcp.assert_not_called()
+        self.discover_mcp.assert_not_called()
 
 
 if __name__ == "__main__":
