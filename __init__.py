@@ -26,6 +26,22 @@ DIGEST_SCRIPT = "followup-digest.py"
 JOB_NAME = "proactive follow-ups"
 JOB_ID_KEY = "review_job_id"
 
+# Audited read operations only. Opting in to a server never grants its other tools.
+MCP_READS = {
+    "context7": ("resolve-library-id", "query-docs"),
+    "figma": ("get_metadata", "get_design_context", "get_screenshot", "get_motion_context",
+              "get_comments", "get_variable_defs", "get_figjam", "get_libraries",
+              "search_design_system", "get_code_connect_map"),
+    "VkusVill": ("vkusvill_products_search", "vkusvill_product_details", "vkusvill_product_barcode",
+                 "vkusvill_product_analogs", "vkusvill_products_discount", "vkusvill_shops",
+                 "vkusvill_recipes", "vkusvill_discounts_personal", "vkusvill_orders_history"),
+    "obsidian": ("note_get", "note_list", "note_get_backlinks", "note_get_outlinks",
+                 "file_list", "file_get_info", "file_read", "vault_get", "vault_list"),
+    "webapp": ("list_artifacts", "get_artifact"),
+    "viajante": ("search_flights", "search_dates", "search_flex", "search_hotels",
+                 "get_hotel_details", "lookup_airports", "lookup_transfers", "price_history"),
+}
+
 
 @lru_cache(maxsize=1)
 def _review_prompt() -> str:
@@ -242,6 +258,56 @@ def _register_travel_tool(ctx) -> None:
     )
 
 
+def _register_mcp_reads(ctx) -> None:
+    def sources():
+        enabled = ctx.get_config("read_sources", [])
+        return {name: ops for name, ops in MCP_READS.items()
+                if isinstance(enabled, list) and name in enabled}
+
+    def catalog(params):
+        if params:
+            return _tool_error("The follow-up source catalog takes no arguments.")
+        return json.dumps({"ok": True, "sources": sources()})
+
+    def read(params):
+        if set(params) != {"server", "tool", "mode", "arguments"}:
+            return _tool_error("Expected server, tool, mode and arguments.")
+        server, tool, mode, arguments = (params[k] for k in ("server", "tool", "mode", "arguments"))
+        if (not isinstance(server, str) or not isinstance(tool, str)
+                or tool not in sources().get(server, ())):
+            return _tool_error("This MCP operation is not enabled for follow-up reviews.")
+        if mode not in ("describe", "read") or not isinstance(arguments, dict):
+            return _tool_error("Use describe or read, with an arguments object.")
+
+        from tools.mcp_tool_discovery import discover_mcp_tools
+        from tools.mcp_tool_schema import mcp_prefixed_tool_name
+        from tools.registry import registry
+
+        discover_mcp_tools(allowed_mcp_names=[server])
+        entry = registry.get_entry(mcp_prefixed_tool_name(server, tool))
+        if entry is None or entry.toolset != f"mcp-{server}":
+            return _tool_error("The MCP operation is not registered in this profile.")
+        if mode == "describe":
+            return json.dumps({"ok": True, **entry.schema}, ensure_ascii=False)
+        return json.dumps(ctx.call_mcp(server, tool, arguments, timeout=20), ensure_ascii=False)
+
+    _register_review_tool(
+        ctx, "followups_mcp_catalog", catalog,
+        "List the MCP sources and read-only operations available for this review.", {},
+        check_fn=lambda: bool(sources()),
+    )
+    _register_review_tool(
+        ctx, "followups_mcp_read", read,
+        "Read from an operation listed in followups_mcp_catalog. Use describe with {} "
+        "to get its argument schema, then read with validated arguments.", {
+            "server": {"type": "string"},
+            "tool": {"type": "string"},
+            "mode": {"type": "string", "enum": ["describe", "read"]},
+            "arguments": {"type": "object", "additionalProperties": True},
+        }, check_fn=lambda: bool(sources()),
+    )
+
+
 def _hermes_home() -> str:
     """The gateway's current profile home, so the helper reads the same board."""
     try:
@@ -341,6 +407,7 @@ def register(ctx) -> None:
                           })
     _register_web_tools(ctx)
     _register_travel_tool(ctx)
+    _register_mcp_reads(ctx)
 
 
 __all__ = ["register"]

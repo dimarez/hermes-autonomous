@@ -62,6 +62,18 @@ The review can then read status for up to ten of your own active trips. It canno
 friends' trips, modify bookings, or manage tracked flights. Mail and calendar are not
 connected. With no opt-in the plugin continues to use only web sources.
 
+### Optional: read other configured MCP sources
+
+To opt in, list the server names in both `mcp_allowlist` and `settings.read_sources`
+under `plugins.entries.hermes-autonomous`. Supported names are `context7`, `figma`,
+`VkusVill`, `obsidian`, `webapp` and `viajante`; use the exact spelling. Keep `byAir`
+in `mcp_allowlist` and `byair` in `read_sources` only for the separate byAir integration.
+
+The review sees only the audited operations in `MCP_READS`, and only if Hermes registered
+the source and operation in this profile. It does not inherit the server's write tools,
+and ordinary chat toolsets are unchanged. After updating this branch, rerun
+`hermes followups-cron --existing` to refresh the scheduled prompt.
+
 ### Upgrade
 
 Update the checkout of this fork, then run `hermes followups-cron --existing`. This refreshes the

@@ -1405,6 +1405,7 @@ class NativeCron(Home):
         self.read_sources = []
         self.mcp = mock.Mock(return_value={"ok": True, "result": []})
         self.discover_mcp = mock.Mock(return_value=[])
+        self.mcp_entries = {}
         self.authority = types.SimpleNamespace(
             runner=None, sessions={"review-session": types.SimpleNamespace(source=None)},
         )
@@ -1434,6 +1435,14 @@ class NativeCron(Home):
         discovery = mock.patch.dict(sys.modules, {"tools.mcp_tool_discovery": types.SimpleNamespace(
             discover_mcp_tools=self.discover_mcp,
         )})
+        registry = mock.patch.dict(sys.modules, {
+            "tools.mcp_tool_schema": types.SimpleNamespace(
+                mcp_prefixed_tool_name=lambda server, tool: f"{server}/{tool}"),
+            "tools.registry": types.SimpleNamespace(
+                registry=types.SimpleNamespace(get_entry=self.mcp_entries.get)),
+        })
+        registry.start()
+        self.addCleanup(registry.stop)
         discovery.start()
         self.addCleanup(discovery.stop)
         self.plugin.register(types.SimpleNamespace(
@@ -1571,6 +1580,34 @@ class NativeCron(Home):
         self.assertFalse(self.invoke("followups_read_active_trips", {"ownership": "all"})["ok"])
         self.mcp.assert_not_called()
         self.discover_mcp.assert_not_called()
+
+    def test_mcp_catalog_and_reads_are_limited_by_operator_and_operation(self):
+        self.provision()
+        self.read_sources = ["obsidian", "Exchange"]
+        self.mcp_entries["obsidian/note_get"] = types.SimpleNamespace(toolset="mcp-obsidian", schema={
+            "description": "Read a note", "parameters": {"type": "object", "properties": {
+                "path": {"type": "string"},
+            }},
+        })
+        tools = self.invoke("followups_mcp_catalog", {})["sources"]
+        self.assertEqual(set(tools), {"obsidian"})
+        self.assertIn("note_get", tools["obsidian"])
+        for server, tool in (("obsidian", "note_delete"), ("Exchange", "list_events"),
+                             ("figma", "get_metadata")):
+            self.assertFalse(self.invoke("followups_mcp_read", {
+                "server": server, "tool": tool, "mode": "read", "arguments": {},
+            })["ok"])
+        self.discover_mcp.assert_not_called()
+        self.mcp.assert_not_called()
+        params = {"server": "obsidian", "tool": "note_get", "mode": "describe", "arguments": {}}
+        self.assertEqual(self.invoke("followups_mcp_read", params)["description"], "Read a note")
+        self.mcp.assert_not_called()
+        params.update(mode="read", arguments={"path": "Travel.md"})
+        self.assertTrue(self.invoke("followups_mcp_read", params)["ok"])
+        self.mcp.assert_called_once_with("obsidian", "note_get", {"path": "Travel.md"}, timeout=20)
+        self.read_sources = []
+        self.assertFalse(self.invoke("followups_mcp_read", params)["ok"])
+        self.assertEqual(self.mcp.call_count, 1)
 
 
 if __name__ == "__main__":

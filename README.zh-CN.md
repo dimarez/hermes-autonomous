@@ -42,6 +42,10 @@ hermes --profile "$PROFILE" followups-cron
 `settings.read_sources: [byair]`。复盘最多只读十个自己的活动行程与航班状态，
 不会读取好友行程或修改预订。没有启用时仍只使用网页来源。
 
+`context7`、`figma`、`VkusVill`、`obsidian`、`webapp` 和 `viajante` 也可以按需开启：
+在 `mcp_allowlist` 和 `settings.read_sources` 中加入对应服务器名（区分大小写）。
+定时任务只能调用 `MCP_READS` 中已审核的读取操作，不继承写入权限；普通聊天工具配置不变。
+
 ### 升级
 
 更新这个分支后运行 `hermes followups-cron --existing`，把新复盘提示和工具配置写入现有任务。`followups.py doctor` 只检查；`doctor --fix` 原地更新唯一匹配的任务，不创建新任务。
