@@ -74,6 +74,24 @@ the source and operation in this profile. It does not inherit the server's write
 and ordinary chat toolsets are unchanged. After updating this branch, rerun
 `hermes followups-cron --existing` to refresh the scheduled prompt.
 
+To automatically include reads from current and future MCP servers enabled in this
+profile, opt in once:
+
+```yaml
+plugins:
+  entries:
+    hermes-autonomous:
+      settings:
+        auto_read_mcp: true
+```
+
+Merge this into the existing entry; the audited `read_sources` continue to work. New
+operations require an explicit `readOnlyHint: true` from the server, checked again on
+the live connection before the call. Disabled servers, profile-excluded tools,
+write tools and tools without a read annotation are not added. Only enable MCP
+servers you trust: annotations are server declarations, not proof of what the
+server does. No per-server plugin change is needed for the automatic mode.
+
 ### Upgrade
 
 Update the checkout of this fork, then run `hermes followups-cron --existing`. This refreshes the

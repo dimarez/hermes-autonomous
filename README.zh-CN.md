@@ -46,6 +46,12 @@ hermes --profile "$PROFILE" followups-cron
 在 `mcp_allowlist` 和 `settings.read_sources` 中加入对应服务器名（区分大小写）。
 定时任务只能调用 `MCP_READS` 中已审核的读取操作，不继承写入权限；普通聊天工具配置不变。
 
+若希望以后新增的 MCP 也自动可读，可在
+`plugins.entries.hermes-autonomous.settings` 设置 `auto_read_mcp: true`。
+已审核的读取操作不变；自动加入的操作必须来自当前 profile 已启用的服务器，
+并明确标注 `readOnlyHint: true`。禁用的服务器、被过滤的工具、写入和未标注操作
+均不会自动授权。标注由服务器自己声明，只启用你信任的 MCP。
+
 ### 升级
 
 更新这个分支后运行 `hermes followups-cron --existing`，把新复盘提示和工具配置写入现有任务。`followups.py doctor` 只检查；`doctor --fix` 原地更新唯一匹配的任务，不创建新任务。

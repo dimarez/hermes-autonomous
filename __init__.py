@@ -1,10 +1,8 @@
 """hermes-autonomous — proactive follow-ups for Hermes Agent.
 
 The review loop is a Hermes cron job. Hermes runs the wake and digest scripts
-before the model, and the review uses two narrowly scoped tools to update the
-board and send a gated DM. Neither tool uses the agent's terminal backend.
-
-No hooks, no background threads, no network calls, no credentials.
+before the model; scoped tools update the board, send a gated DM and read
+sources through the profile's native Hermes clients, not the agent terminal.
 """
 
 from __future__ import annotations
@@ -258,43 +256,141 @@ def _register_travel_tool(ctx) -> None:
     )
 
 
+def _mcp_entry(server, tool):
+    from tools.mcp_tool_schema import mcp_prefixed_tool_name
+    from tools.registry import registry
+
+    entry = registry.get_entry(mcp_prefixed_tool_name(server, tool))
+    return entry if entry is not None and entry.toolset == f"mcp-{server}" else None
+
+
+def _mcp_read_hints(server):
+    from tools.mcp_tool_common import _core
+    from tools.mcp_tool_scope import _resolve_server_key
+
+    return _core._tool_read_only_hints.get(_resolve_server_key(server), {})
+
+
+def _call_annotated_mcp(server, tool, arguments):
+    """Use Hermes's RPC admission and budget gates, but never upgrade consent to write."""
+    from tools.mcp_tool_common import _core
+    from tools.mcp_tool_handlers import (
+        _RefusedRetry, _acquire_call_server, _call_tool_racing_stdio_death,
+        _check_circuit_breaker, _dispatch, _render_call_tool_result, _tool_call_scope,
+        _track_inflight_rpc, _trust_gate_check,
+    )
+    from tools.mcp_tool_scope import _resolve_server_key
+
+    timeout = 20
+    denied = _tool_error("The live MCP tool is not annotated read-only; it was not run.")
+    if error := _check_circuit_breaker(server):
+        return error
+    connection, error = _acquire_call_server(server, timeout)
+    if connection is None:
+        return error
+    if _mcp_read_hints(server).get(tool) is not True or _mcp_entry(server, tool) is None:
+        return denied
+    key = _resolve_server_key(server)
+    booked = []
+    if error := _trust_gate_check(server, tool, booked, arguments):
+        return error
+    op = f"tools/call {tool}"
+
+    async def read():
+        async with _tool_call_scope(connection, False, ()), _track_inflight_rpc(connection, server, op):
+            if (_core._servers.get(key) is not connection or connection.session is None
+                    or connection._reconnecting
+                    or _core._tool_read_only_hints.get(key, {}).get(tool) is not True):
+                return _RefusedRetry(denied)
+            result = await _call_tool_racing_stdio_death(connection, server, tool, arguments)
+        return _render_call_tool_result(result, server)
+
+    # Do not retry with a replacement session (or replay a possibly charged read).
+    raw = _dispatch(server, connection, op, read, timeout, (),
+                    lambda _: _core._bump_server_error(server), record_outcome=True)
+    if isinstance(raw, _RefusedRetry):
+        for charge in booked:
+            charge.refund()
+    return raw
+
+
 def _register_mcp_reads(ctx) -> None:
-    def sources():
+    def audited():
         enabled = ctx.get_config("read_sources", [])
         return {name: ops for name, ops in MCP_READS.items()
                 if isinstance(enabled, list) and name in enabled}
 
+    def auto():
+        return ctx.get_config("auto_read_mcp", False) is True
+
+    def configured():
+        from tools.mcp_tool_common import mcp_server_enabled
+        from tools.mcp_tool_config import _load_mcp_config
+        from tools.mcp_tool_discovery import _owner_secret_scope
+
+        with _owner_secret_scope():
+            return {name: cfg for name, cfg in _load_mcp_config().items() if mcp_server_enabled(cfg)}
+
+    def available():
+        return auto() or bool(audited())
+
     def catalog(params):
         if params:
             return _tool_error("The follow-up source catalog takes no arguments.")
-        return json.dumps({"ok": True, "sources": sources()})
+        from tools.mcp_tool_discovery import discover_mcp_tools
+        from tools.mcp_tool_registration import _make_tool_filter
+
+        fixed, automatic = audited(), auto()
+        servers = {name: cfg for name, cfg in configured().items() if automatic or name in fixed}
+        if servers:
+            discover_mcp_tools(allowed_mcp_names=sorted(servers))
+        sources = {}
+        for server, cfg in sorted(servers.items()):
+            tools = set(fixed.get(server, ()))
+            if automatic:
+                tools.update(tool for tool, hint in _mcp_read_hints(server).items() if hint is True)
+            allowed = _make_tool_filter(server, cfg)
+            reads = [tool for tool in sorted(tools) if allowed(tool) and _mcp_entry(server, tool)]
+            if reads:
+                sources[server] = reads
+        return json.dumps({"ok": True, "sources": sources})
 
     def read(params):
         if set(params) != {"server", "tool", "mode", "arguments"}:
             return _tool_error("Expected server, tool, mode and arguments.")
         server, tool, mode, arguments = (params[k] for k in ("server", "tool", "mode", "arguments"))
-        if (not isinstance(server, str) or not isinstance(tool, str)
-                or tool not in sources().get(server, ())):
-            return _tool_error("This MCP operation is not enabled for follow-up reviews.")
+        if not isinstance(server, str) or not isinstance(tool, str):
+            return _tool_error("Expected an MCP server and tool name.")
         if mode not in ("describe", "read") or not isinstance(arguments, dict):
             return _tool_error("Use describe or read, with an arguments object.")
 
         from tools.mcp_tool_discovery import discover_mcp_tools
-        from tools.mcp_tool_schema import mcp_prefixed_tool_name
-        from tools.registry import registry
+        from tools.mcp_tool_registration import _make_tool_filter
 
-        discover_mcp_tools(allowed_mcp_names=[server])
-        entry = registry.get_entry(mcp_prefixed_tool_name(server, tool))
-        if entry is None or entry.toolset != f"mcp-{server}":
-            return _tool_error("The MCP operation is not registered in this profile.")
+        fixed = tool in audited().get(server, ())
+        cfg = configured().get(server) if fixed or auto() else None
+        if cfg is None or not _make_tool_filter(server, cfg)(tool):
+            return _tool_error("This MCP operation is not enabled for follow-up reviews.")
+        entry = _mcp_entry(server, tool)
+        if entry is None:
+            discover_mcp_tools(allowed_mcp_names=[server])
+            entry = _mcp_entry(server, tool)
+        if entry is None or (not fixed and _mcp_read_hints(server).get(tool) is not True):
+            return _tool_error("This MCP operation is not enabled for follow-up reviews.")
         if mode == "describe":
             return json.dumps({"ok": True, **entry.schema}, ensure_ascii=False)
-        return json.dumps(ctx.call_mcp(server, tool, arguments, timeout=20), ensure_ascii=False)
+        if fixed:
+            result = ctx.call_mcp(server, tool, arguments, timeout=20)
+        else:
+            # The profile's explicit auto-read consent covers new enabled servers,
+            # not unscoped access via the normal per-server PluginContext API.
+            result = ctx._mcp_envelope(_call_annotated_mcp(server, tool, arguments))
+        return json.dumps(result, ensure_ascii=False)
 
     _register_review_tool(
         ctx, "followups_mcp_catalog", catalog,
         "List the MCP sources and read-only operations available for this review.", {},
-        check_fn=lambda: bool(sources()),
+        check_fn=available,
     )
     _register_review_tool(
         ctx, "followups_mcp_read", read,
@@ -304,7 +400,7 @@ def _register_mcp_reads(ctx) -> None:
             "tool": {"type": "string"},
             "mode": {"type": "string", "enum": ["describe", "read"]},
             "arguments": {"type": "object", "additionalProperties": True},
-        }, check_fn=lambda: bool(sources()),
+        }, check_fn=available,
     )
 
 

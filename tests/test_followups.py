@@ -8,6 +8,7 @@ subprocess, the same way cron does. Standard library only:
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import os
@@ -21,6 +22,7 @@ import tempfile
 import time
 import types
 import unittest
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -1406,6 +1408,23 @@ class NativeCron(Home):
         self.mcp = mock.Mock(return_value={"ok": True, "result": []})
         self.discover_mcp = mock.Mock(return_value=[])
         self.mcp_entries = {}
+        self.auto_read = False
+        self.mcp_servers = {"obsidian": {}}
+        self.mcp_hints = {}
+        self.mcp_rpc = mock.AsyncMock(return_value=object())
+        connection = types.SimpleNamespace(session=object(), _reconnecting=False)
+        self.mcp_core = types.SimpleNamespace(
+            _tool_read_only_hints=self.mcp_hints, _servers={"new-source": connection},
+            _bump_server_error=mock.Mock(),
+        )
+        self.mcp_connection = mock.Mock(return_value=(connection, None))
+        self.mcp_dispatch = mock.Mock(side_effect=lambda server, conn, op, call, *a, **kw: asyncio.run(call()))
+
+        @asynccontextmanager
+        async def admission(*args, **kwargs):
+            yield
+
+        self.mcp_admission = mock.Mock(side_effect=admission)
         self.authority = types.SimpleNamespace(
             runner=None, sessions={"review-session": types.SimpleNamespace(source=None)},
         )
@@ -1434,12 +1453,27 @@ class NativeCron(Home):
         self.addCleanup(modules.stop)
         discovery = mock.patch.dict(sys.modules, {"tools.mcp_tool_discovery": types.SimpleNamespace(
             discover_mcp_tools=self.discover_mcp,
+            _owner_secret_scope=nullcontext,
         )})
         registry = mock.patch.dict(sys.modules, {
             "tools.mcp_tool_schema": types.SimpleNamespace(
                 mcp_prefixed_tool_name=lambda server, tool: f"{server}/{tool}"),
             "tools.registry": types.SimpleNamespace(
                 registry=types.SimpleNamespace(get_entry=self.mcp_entries.get)),
+            "tools.mcp_tool_common": types.SimpleNamespace(
+                _core=self.mcp_core, mcp_server_enabled=lambda cfg: cfg.get("enabled", True)),
+            "tools.mcp_tool_config": types.SimpleNamespace(_load_mcp_config=lambda: self.mcp_servers),
+            "tools.mcp_tool_scope": types.SimpleNamespace(_resolve_server_key=lambda name: name),
+            "tools.mcp_tool_registration": types.SimpleNamespace(
+                _make_tool_filter=lambda name, cfg: lambda tool: tool not in cfg.get("excluded", [])),
+            "tools.mcp_tool_handlers": types.SimpleNamespace(
+                _acquire_call_server=self.mcp_connection, _check_circuit_breaker=lambda _: None,
+                _tool_call_scope=self.mcp_admission, _track_inflight_rpc=admission,
+                _trust_gate_check=lambda *args: None, _dispatch=self.mcp_dispatch,
+                _RefusedRetry=type("_RefusedRetry", (str,), {}),
+                _call_tool_racing_stdio_death=self.mcp_rpc,
+                _render_call_tool_result=lambda *a: '{"result":"fresh data"}',
+            ),
         })
         registry.start()
         self.addCleanup(registry.stop)
@@ -1451,8 +1485,11 @@ class NativeCron(Home):
             register_cli_command=lambda name, help, setup_fn, handler_fn: self.cli.update(
                 {name: handler_fn}),
             current_cron_execution=lambda: self.execution,
-            get_config=lambda key, default: self.read_sources if key == "read_sources" else default,
+            get_config=lambda key, default: {"read_sources": self.read_sources,
+                                            "auto_read_mcp": self.auto_read}.get(key, default),
             call_mcp=self.mcp,
+            _mcp_envelope=mock.Mock(side_effect=lambda raw: {"ok": "result" in json.loads(raw),
+                                                            **json.loads(raw)}),
             state=types.SimpleNamespace(get=self.state.get, set=self.state.__setitem__),
         ))
 
@@ -1597,7 +1634,7 @@ class NativeCron(Home):
             self.assertFalse(self.invoke("followups_mcp_read", {
                 "server": server, "tool": tool, "mode": "read", "arguments": {},
             })["ok"])
-        self.discover_mcp.assert_not_called()
+        self.discover_mcp.assert_called_once_with(allowed_mcp_names=["obsidian"])
         self.mcp.assert_not_called()
         params = {"server": "obsidian", "tool": "note_get", "mode": "describe", "arguments": {}}
         self.assertEqual(self.invoke("followups_mcp_read", params)["description"], "Read a note")
@@ -1608,6 +1645,62 @@ class NativeCron(Home):
         self.read_sources = []
         self.assertFalse(self.invoke("followups_mcp_read", params)["ok"])
         self.assertEqual(self.mcp.call_count, 1)
+
+    def test_mcp_auto_adds_new_enabled_sources_and_only_exact_read_hints(self):
+        self.provision()
+        self.auto_read = True
+        self.read_sources = ["obsidian"]
+        self.mcp_servers.update({"new-source": {"excluded": ["filtered"]}, "Exchange": {"enabled": False}})
+        self.mcp_hints.update({"new-source": {
+            "fetch": True, "write": False, "untyped": None, "ambiguous": 1, "filtered": True,
+        }, "Exchange": {"list_events": True}})
+        for server, tool in (("obsidian", "note_get"), ("Exchange", "list_events"), *(
+                ("new-source", tool) for tool in self.mcp_hints["new-source"])):
+            self.mcp_entries[f"{server}/{tool}"] = types.SimpleNamespace(
+                toolset=f"mcp-{server}", schema={"description": "An MCP tool"})
+        catalog = self.invoke("followups_mcp_catalog", {})["sources"]
+        self.assertEqual(catalog, {"obsidian": ["note_get"], "new-source": ["fetch"]})
+        self.discover_mcp.assert_called_once_with(allowed_mcp_names=["new-source", "obsidian"])
+        for server, tool in (("new-source", "write"), ("new-source", "untyped"),
+                             ("new-source", "ambiguous"), ("new-source", "filtered"),
+                             ("Exchange", "list_events")):
+            self.assertFalse(self.invoke("followups_mcp_read", {
+                "server": server, "tool": tool, "mode": "read", "arguments": {},
+            })["ok"])
+        self.mcp_rpc.assert_not_called()
+        params = {"server": "new-source", "tool": "fetch", "mode": "describe", "arguments": {}}
+        self.assertEqual(self.invoke("followups_mcp_read", params)["description"], "An MCP tool")
+        self.mcp_rpc.assert_not_called()
+        params.update(mode="read", arguments={"query": "sunrise"})
+        self.assertEqual(self.invoke("followups_mcp_read", params)["result"], "fresh data")
+        self.mcp_rpc.assert_awaited_once_with(self.mcp_core._servers["new-source"], "new-source", "fetch",
+                                             {"query": "sunrise"})
+        self.mcp.assert_not_called()
+        self.mcp_servers["new-source"]["enabled"] = False
+        self.assertFalse(self.invoke("followups_mcp_read", params)["ok"])
+        self.assertNotIn("new-source", self.invoke("followups_mcp_catalog", {})["sources"])
+        self.mcp_rpc.assert_awaited_once()
+
+    def test_mcp_auto_rechecks_the_live_annotation_at_rpc_admission(self):
+        self.provision()
+        self.auto_read = True
+        self.mcp_servers["new-source"] = {}
+        self.mcp_entries["new-source/fetch"] = types.SimpleNamespace(
+            toolset="mcp-new-source", schema={"description": "A read"})
+        self.mcp_hints["new-source"] = {"fetch": True}
+        self.assertEqual(self.invoke("followups_mcp_catalog", {})["sources"], {"new-source": ["fetch"]})
+
+        @asynccontextmanager
+        async def revoke(*args, **kwargs):
+            # A tools/list refresh wins the race for the connection's lock.
+            self.mcp_hints["new-source"] = {"fetch": False}
+            yield
+
+        self.mcp_admission.side_effect = revoke
+        params = {"server": "new-source", "tool": "fetch", "mode": "read", "arguments": {}}
+        self.assertFalse(self.invoke("followups_mcp_read", params)["ok"])
+        self.mcp_rpc.assert_not_called()
+        self.mcp.assert_not_called()
 
 
 if __name__ == "__main__":
